@@ -1,3 +1,4 @@
 outputs/
 __pycache__/
 condor_logs/
+debugging/

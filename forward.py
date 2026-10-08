@@ -8,6 +8,8 @@ This is the only file that calls model(**batch). The directions it uses
 come from directions.py.
 """
 
+import math
+
 import torch
 
 from directions import apply_resolved_update, build_step_directions, probe_coefficients
@@ -43,10 +45,18 @@ def zo_step(model, batch, layers, parameter_count, requested_rank, epsilon, lear
     def loss_on_this_batch() -> float:
         return forward_loss(model, batch)
 
-    coefficients = probe_coefficients(layers, frames, norms, epsilon, loss_on_this_batch)
+    differences, coefficients = probe_coefficients(
+        layers, frames, norms, epsilon, loss_on_this_batch
+    )
+    # Length of the weights before the step. The probes restore them first.
+    weight_l2 = _participating_weight_l2(layers)
+    grad_l2 = math.sqrt(sum(coefficient * coefficient for coefficient in coefficients))
     scale = apply_resolved_update(
         layers, frames, norms, coefficients, parameter_count, learning_rate
     )
+    # ||Δθ|| = (d / r') * lr * ||ĝ||, and ||ĝ|| = sqrt(sum c_i^2) because the q_i are orthonormal.
+    step_l2 = scale * learning_rate * grad_l2
+    step_to_weight_l2 = step_l2 / weight_l2 if weight_l2 > 0.0 else 0.0
 
     # Logged after the step, on the same batch. Not a probe forward.
     with torch.no_grad():
@@ -65,6 +75,12 @@ def zo_step(model, batch, layers, parameter_count, requested_rank, epsilon, lear
         "max_layer_rank": max(layer_ranks) if layer_ranks else 0,
         "zo_random_seed": int(step_seed),
         "effective_batch_size": int(batch["labels"].shape[0]),
+        "loss_differences": differences,
+        "directional_derivatives": coefficients,
+        "grad_l2": grad_l2,
+        "step_l2": step_l2,
+        "weight_l2": weight_l2,
+        "step_to_weight_l2": step_to_weight_l2,
     }
 
 
@@ -90,6 +106,19 @@ def evaluate(model, loader, device) -> tuple[float, float, int]:
     if count == 0:
         raise RuntimeError("Evaluation loader produced no examples.")
     return total_loss / count, correct / count, count
+
+
+def _participating_weight_l2(layers) -> float:
+    """L2 length of the parameters the update is allowed to move.
+
+    The sum of squares is accumulated in float64. A float32 sum over a
+    model of this size loses the smaller squares.
+    """
+    total = 0.0
+    with torch.no_grad():
+        for layer in layers:
+            total += float(layer.param.detach().double().pow(2).sum().item())
+    return math.sqrt(total)
 
 
 def move_batch(batch: dict, device: torch.device) -> dict:

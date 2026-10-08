@@ -1,10 +1,13 @@
 """Gradient-informed directions built from the low-rank factors.
 
-Each matrix gets Gaussian factors A and B. The SVD of their product
-splits it into orthonormal pieces. Component i of the global direction stacks
-alpha_ell * u_ell,i v_ell,i^T across the matrices that have that component.
-Dividing by the stacked length makes the queried direction unit length,
-which is what the two-point formula assumes.
+Each trainable matrix gets Gaussian factors A and B. The SVD of their
+product splits it into orthonormal pieces. A trainable vector, such as a
+bias or a LayerNorm scale, is treated as an n x 1 matrix, so its rank is
+1: it joins direction 0 and contributes 0 to every later direction.
+Component i of the global direction stacks alpha_ell * u_ell,i v_ell,i^T
+across the parameters that have that component. Dividing by the stacked
+length makes the queried direction unit length, which is what the two-point
+formula assumes.
 
 This file never runs the model. When a loss is needed, the caller passes
 in a function that computes it (see forward.zo_step).
@@ -12,16 +15,16 @@ in a function that computes it (see forward.zo_step).
 
 import math
 from dataclasses import dataclass
-
 import torch
-
 import constants
 
 
 @dataclass
 class MatrixLayer:
-    """One weight matrix in the zeroth-order update.
+    """One trainable parameter in the zeroth-order update.
 
+    A matrix keeps its real shape. A vector is factored as n x 1, so
+    `cols` is 1 and `rank_cap` is 1, while `param` itself stays 1-D.
     Built once by collect_matrices and reused on every step. Only the
     tensor behind `param` changes during training.
     """
@@ -83,30 +86,33 @@ def _leading_singular_count(singular_values: torch.Tensor, rel_tol: float) -> in
 
 
 def collect_matrices(model: torch.nn.Module, requested_rank: int):
-    """Select the matrices the update is allowed to move.
+    """Select every trainable vector and matrix the update is allowed to move.
 
-    d is the sum of their entries, not the parameter count of the whole
-    model. A matrix thinner than the requested rank still participates:
-    it only receives its leading rank_cap components.
+    d is the sum of their entries. A matrix thinner than the requested rank
+    still participates: it only receives its leading rank_cap components.
+    A vector is an n x 1 matrix, so its rank cap is 1.
 
     Returns (included layers, d, excluded parameters with a reason).
     """
     included = []
     excluded = []
 
-    # Keep trainable 2-D weights. Vectors (biases, LayerNorm) cannot be
-    # written as a u v^T product, so they stay at their initial values.
+    # requires_grad is the filter. Vectors are included by viewing them as
+    # n x 1, which the same SVD path can factor.
     for name, param in model.named_parameters():
         if not param.requires_grad:
             excluded.append({"name": name, "reason": "requires_grad is False"})
             continue
-        if param.ndim != 2:
+        if param.ndim == 2:
+            rows, cols = int(param.shape[0]), int(param.shape[1])
+        elif param.ndim == 1:
+            rows, cols = int(param.shape[0]), 1
+        else:
             excluded.append({"name": name, "reason": f"{param.ndim}-dimensional"})
             continue
-        rows, cols = param.shape
         rank_cap = min(requested_rank, rows, cols)
         if rank_cap < 1:
-            excluded.append({"name": name, "reason": "empty matrix"})
+            excluded.append({"name": name, "reason": "empty parameter"})
             continue
         included.append(
             MatrixLayer(
@@ -120,9 +126,9 @@ def collect_matrices(model: torch.nn.Module, requested_rank: int):
         )
 
     if not included:
-        raise RuntimeError("No trainable matrices to perturb.")
+        raise RuntimeError("No trainable parameters to perturb.")
 
-    # d needs every included matrix, so alpha is filled in on a second pass.
+    # d needs every included parameter, so alpha is filled in on a second pass.
     total = sum(layer.rows * layer.cols for layer in included)
     for layer in included:
         # alpha_ell = sqrt(d_ell / d) gives each full direction unit length
@@ -179,35 +185,40 @@ def direction_norms(layers: list[MatrixLayer], frames) -> list[float]:
 
 
 def accumulate_direction(layers, frames, index: int, coefficient: float, norm: float):
-    """Add coefficient * q_index to every matrix that carries component index.
+    """Add coefficient * q_index to every parameter that carries component index.
 
     This is the only function that writes to the weights. Probes, the
     restore after a probe, and the final update all go through it.
+    A vector has rank 1, so every index above 0 leaves it unchanged.
     """
     for layer, (direction_u, direction_v, rank_num) in zip(layers, frames):
-        # A thin matrix has no piece for this component.
+        # This parameter has no piece for this component. Its share of q_i is 0.
         if index >= rank_num:
             continue
 
         # Frames are built on CPU; move this one column pair to the weight.
         column_u = direction_u[:, index].to(device=layer.param.device, dtype=layer.param.dtype)
         column_v = direction_v[:, index].to(device=layer.param.device, dtype=layer.param.dtype)
+        # alpha / norm turns this piece into its share of unit q_i.
+        step = coefficient * layer.alpha / norm
+        if layer.param.ndim == 1:
+            # u v^T is n x 1. The parameter is stored as a vector of length n.
+            layer.param.data.add_(column_u * column_v.reshape(-1)[0], alpha=step)
+        else:
+            layer.param.data.add_(torch.outer(column_u, column_v), alpha=step)
 
-        # alpha / norm turns this matrix's piece into its share of unit q_i.
-        layer.param.data.add_(
-            torch.outer(column_u, column_v),
-            alpha=coefficient * layer.alpha / norm,
-        )
 
-
-def probe_coefficients(layers, frames, norms, epsilon: float, loss_fn) -> list[float]:
+def probe_coefficients(layers, frames, norms, epsilon: float, loss_fn):
     """Two forwards per direction, all on the loss_fn the caller closed over.
 
     The caller passes a loss on one fixed batch. The +eps / -2eps / +eps
     cycle puts the weights back where they started before the next direction.
 
-    Returns c_i ≈ q_i^T grad L for each realized direction.
+    Returns (loss differences, directional derivatives), one entry per
+    direction. The difference is L+_i - L-_i. The derivative is
+    c_i = (L+_i - L-_i) / (2 eps) ≈ q_i^T grad L.
     """
+    differences = []
     coefficients = []
     with torch.no_grad():
         for index, norm in enumerate(norms):
@@ -223,8 +234,10 @@ def probe_coefficients(layers, frames, norms, epsilon: float, loss_fn) -> list[f
             accumulate_direction(layers, frames, index, epsilon, norm)
 
             # Central difference along the unit direction q_i.
-            coefficients.append((loss_plus - loss_minus) / (2.0 * epsilon))
-    return coefficients
+            gap = loss_plus - loss_minus
+            differences.append(gap)
+            coefficients.append(gap / (2.0 * epsilon))
+    return differences, coefficients
 
 
 def apply_resolved_update(layers, frames, norms, coefficients, parameter_count: int, learning_rate: float):

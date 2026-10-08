@@ -85,14 +85,20 @@ def run_pipeline(
     for parameter in model.parameters():
         parameter.requires_grad_(False)
 
-    thin = [layer.name for layer in layers if layer.rank_cap < perturbation_rank]
-    print(f"d (participating matrix entries): {parameter_count}")
-    print(f"participating matrices: {len(layers)}")
+    vectors = [layer for layer in layers if layer.param.ndim == 1]
+    thin_matrices = [
+        layer.name
+        for layer in layers
+        if layer.param.ndim == 2 and layer.rank_cap < perturbation_rank
+    ]
+    print(f"d (participating entries): {parameter_count}")
+    print(f"participating parameters: {len(layers)}")
+    print(f"participating vectors, rank 1, direction 0 only: {len(vectors)}")
     print(f"excluded parameters: {len(excluded)}")
-    if thin:
+    if thin_matrices:
         print(
             "matrices thinner than the requested rank, "
-            f"capped at their smaller side: {thin}"
+            f"capped at their smaller side: {thin_matrices}"
         )
 
     train_loader = make_loader(train_rows, tokenizer, batch_size, shuffle=True)
@@ -124,7 +130,7 @@ def run_pipeline(
             "participating": [
                 {
                     "name": layer.name,
-                    "shape": [layer.rows, layer.cols],
+                    "shape": list(layer.param.shape),
                     "rank_cap": layer.rank_cap,
                     "alpha": layer.alpha,
                 }
@@ -180,8 +186,18 @@ def run_pipeline(
                     f"forwards={record['n_forward_passes']} "
                     f"forwards_total={forward_total} "
                     f"scale={record['scale']:.6g} "
+                    f"grad_l2={record['grad_l2']:.6g} "
+                    f"step_l2={record['step_l2']:.6g} "
+                    f"weight_l2={record['weight_l2']:.6g} "
+                    f"step_to_weight_l2={record['step_to_weight_l2']:.6g} "
                     f"train_loss={record['train_loss']:.6f} "
                     f"train_acc={record['train_accuracy']:.4f}"
+                )
+                print(
+                    "  loss_differences="
+                    + _format_floats(record["loss_differences"])
+                    + " directional_derivatives="
+                    + _format_floats(record["directional_derivatives"])
                 )
 
                 # Score the fixed test pool. These forwards are not counted.
@@ -229,6 +245,11 @@ def _experiment_stem(config: dict) -> str:
         f"_test{token(config['test_size_requested'])}"
         f"_ep{token(config['epochs'])}"
     )
+
+
+def _format_floats(values) -> str:
+    """Compact text for a short list of per-direction numbers."""
+    return "[" + ", ".join(f"{value:.6g}" for value in values) + "]"
 
 
 def flush_outputs(metrics: dict, model: torch.nn.Module, output_dir: Path):
