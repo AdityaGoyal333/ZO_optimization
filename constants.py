@@ -28,4 +28,4 @@ MAX_SEQUENCE_LENGTH = 512
 
 # The written step cannot be longer than this fraction of the current weights.
 # step_l2 / weight_l2 after clipping stays at or below this value.
-MAX_STEP_TO_WEIGHT_L2 = 0.0015
+MAX_STEP_TO_WEIGHT_L2 = 0.003

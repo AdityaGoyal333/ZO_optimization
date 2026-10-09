@@ -74,7 +74,7 @@ def run_pipeline(
 
     # --- Model ---
     tokenizer = load_hf_tokenizer(hf_model_name)
-    model = load_hf_model(hf_model_name, dataset_spec["num_labels"], tokenizer)
+    model = load_hf_model(hf_model_name, tokenizer, dataset_spec["label_words"])
     model.to(device)
     # Dropout would make the plus and minus probes two different functions.
     model.eval()
@@ -101,8 +101,8 @@ def run_pipeline(
             f"capped at their smaller side: {thin_matrices}"
         )
 
-    train_loader = make_loader(train_rows, tokenizer, batch_size, shuffle=True)
-    test_loader = make_loader(test_rows, tokenizer, batch_size, shuffle=False)
+    train_loader = make_loader(train_rows, tokenizer, dataset_spec, batch_size, shuffle=True)
+    test_loader = make_loader(test_rows, tokenizer, dataset_spec, batch_size, shuffle=False)
 
     # --- Metrics: the run config, then one record per update and per eval ---
     output_path = Path(output_dir)

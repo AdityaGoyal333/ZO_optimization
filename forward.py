@@ -16,18 +16,35 @@ import constants
 from directions import apply_resolved_update, build_step_directions, probe_coefficients
 
 
+def class_logits(model, batch) -> torch.Tensor:
+    """Logits of the label words at the mask. Shape is batch by number of classes.
+
+    The masked-word head still scores the whole vocabulary. Cross-entropy
+    sees only the label-word columns, which is the MeZO RoBERTa loss.
+    """
+    outputs = model(
+        input_ids=batch["input_ids"],
+        attention_mask=batch["attention_mask"],
+    )
+    positions = batch["mask_pos"]
+    hidden = outputs.logits[torch.arange(positions.shape[0], device=outputs.logits.device), positions]
+    word_ids = model.label_word_ids.to(hidden.device)
+    return hidden.index_select(dim=-1, index=word_ids)
+
+
 def forward_loss(model, batch) -> float:
     """Mean loss of this batch. The caller decides whether it is a probe."""
-    outputs = model(**batch)
-    return float(outputs.loss.item())
+    loss = torch.nn.functional.cross_entropy(class_logits(model, batch), batch["labels"])
+    return float(loss.item())
 
 
 def forward_loss_and_accuracy(model, batch) -> tuple[float, float]:
     """Mean loss and fraction correct. Used after the weights have moved."""
-    outputs = model(**batch)
-    predictions = outputs.logits.argmax(dim=-1)
+    logits = class_logits(model, batch)
+    loss = torch.nn.functional.cross_entropy(logits, batch["labels"])
+    predictions = logits.argmax(dim=-1)
     accuracy = float((predictions == batch["labels"]).float().mean().item())
-    return float(outputs.loss.item()), accuracy
+    return float(loss.item()), accuracy
 
 
 def zo_step(model, batch, layers, parameter_count, requested_rank, epsilon, learning_rate, step_seed):
@@ -101,13 +118,12 @@ def evaluate(model, loader, device) -> tuple[float, float, int]:
     with torch.no_grad():
         for batch in loader:
             batch = move_batch(batch, device)
-            outputs = model(**batch)
-
-            # outputs.loss is a batch mean. Weight it by batch size so a
-            # short final batch counts per example, not per batch.
+            logits = class_logits(model, batch)
+            loss = torch.nn.functional.cross_entropy(logits, batch["labels"])
+            # Loss is a batch mean. Weight it so a short final batch counts per example.
             batch_size = int(batch["labels"].shape[0])
-            total_loss += float(outputs.loss.item()) * batch_size
-            correct += int((outputs.logits.argmax(dim=-1) == batch["labels"]).sum().item())
+            total_loss += float(loss.item()) * batch_size
+            correct += int((logits.argmax(dim=-1) == batch["labels"]).sum().item())
             count += batch_size
     if count == 0:
         raise RuntimeError("Evaluation loader produced no examples.")

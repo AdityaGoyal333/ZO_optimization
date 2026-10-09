@@ -49,23 +49,61 @@ def load_hf_tokenizer(hf_model_name: str):
     return AutoTokenizer.from_pretrained(hf_model_name)
 
 
-def load_hf_model(hf_model_name: str, num_labels: int, tokenizer):
-    """Load a sequence-classification model with num_labels outputs, in fp32."""
-    from transformers import AutoModelForSequenceClassification
+def load_hf_model(hf_model_name: str, tokenizer, label_words: list[str]):
+    """Load the bidirectional encoder and its pretrained masked-word head.
 
-    model = AutoModelForSequenceClassification.from_pretrained(
+    There is no classification head. The loss later keeps only the logits of
+    the label words, so those words are stored on the model as token ids.
+    Each word must be one token, matching the MeZO RoBERTa setup.
+    """
+    from transformers import AutoModelForMaskedLM
+
+    model = AutoModelForMaskedLM.from_pretrained(
         hf_model_name,
-        num_labels=num_labels,
         torch_dtype=torch.float32,
         low_cpu_mem_usage=True,
     )
-
-    # OPT-style models ship without a pad token. Padding is needed to batch,
-    # and the model must know the pad id to find each sequence's last token.
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     model.config.pad_token_id = tokenizer.pad_token_id
+    model.label_word_ids = torch.tensor(
+        [_one_token_id(tokenizer, word) for word in label_words],
+        dtype=torch.long,
+    )
     return model
+
+
+def _one_token_id(tokenizer, word: str) -> int:
+    """Id of ' word'. The leading space is how RoBERTa stores a whole word."""
+    pieces = tokenizer.tokenize(" " + word)
+    if len(pieces) != 1:
+        raise ValueError(f"label word {word!r} tokenizes to {pieces}, not one token")
+    return int(tokenizer.convert_tokens_to_ids(pieces[0]))
+
+
+def prompt_text(row: dict, spec: dict, mask_token: str) -> str:
+    """MeZO prompt. The mask token is the only position the loss reads."""
+    text_a = row["text_a"]
+    text_b = row.get("text_b") or ""
+    kind = spec["prompt"]
+    if kind == "it_was":
+        return f"{text_a} It was {mask_token}."
+    if kind == "this_is":
+        return f"{text_a} This is {mask_token}."
+    if kind == "nli":
+        premise = text_a[:-1] if text_a else text_a
+        return f"{premise}?{mask_token}, {_lower_first(text_b)}"
+    if kind == "pair":
+        return f"{text_a}{mask_token}, {_lower_first(text_b)}"
+    if kind == "trec":
+        return f"{mask_token}: {text_a}"
+    raise ValueError(f"unknown prompt {kind}")
+
+
+def _lower_first(text: str) -> str:
+    if not text:
+        return text
+    return text[0].lower() + text[1:]
 
 
 def sample_training_rows(dataset, spec: dict, k: int, rng: np.random.Generator) -> list[dict]:
@@ -126,28 +164,30 @@ def sample_test_rows(dataset, spec: dict, test_size: int, rng: np.random.Generat
     return _materialize(dataset, picked, spec)
 
 
-def make_collate(tokenizer):
-    """Return a collate_fn that tokenizes a list of rows into one batch."""
+def make_collate(tokenizer, spec: dict):
+    """Tokenize the mask prompt. Class ids are not model inputs."""
 
     def collate(rows: list[dict]) -> dict:
-        # Sentence-pair tasks also carry text_b. Single-sentence tasks pass None.
-        text_b = [row["text_b"] for row in rows] if "text_b" in rows[0] else None
+        texts = [prompt_text(row, spec, tokenizer.mask_token) for row in rows]
         encoded = tokenizer(
-            [row["text_a"] for row in rows],
-            text_pair=text_b,
+            texts,
             padding=True,
             truncation=True,
             max_length=constants.MAX_SEQUENCE_LENGTH,
             return_tensors="pt",
         )
-        # Passing labels makes the model return the loss as well as the logits.
+        mask_hits = encoded["input_ids"] == tokenizer.mask_token_id
+        mask_pos = mask_hits.int().argmax(dim=1)
+        if not torch.all(mask_hits.gather(1, mask_pos.unsqueeze(1))):
+            raise RuntimeError("a prompt lost its mask token during truncation")
+        encoded["mask_pos"] = mask_pos
         encoded["labels"] = torch.tensor([row["label"] for row in rows], dtype=torch.long)
         return encoded
 
     return collate
 
 
-def make_loader(rows: list[dict], tokenizer, batch_size: int, shuffle: bool) -> DataLoader:
+def make_loader(rows: list[dict], tokenizer, spec: dict, batch_size: int, shuffle: bool) -> DataLoader:
     """Batch a fixed pool. Shuffling uses DATALOADER_SEED, not the run seed.
 
     drop_last is False, so a batch size larger than the pool gives one
@@ -164,7 +204,7 @@ def make_loader(rows: list[dict], tokenizer, batch_size: int, shuffle: bool) -> 
         shuffle=shuffle,
         drop_last=False,
         generator=generator,
-        collate_fn=make_collate(tokenizer),
+        collate_fn=make_collate(tokenizer, spec),
     )
 
 

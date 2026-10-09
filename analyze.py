@@ -94,12 +94,33 @@ def plot_step_ratio(updates: list[dict], lower: float, upper: float, path: Path)
     plt.close(figure)
 
 
+def _mark_final(axis, x, y, legend, text, y_offset):
+    """Star one final score and write its value next to the marker.
+
+    The legend stays a short name. The number is drawn on the point, because
+    a star alone does not say what the score was. Two finals share one x, so
+    opposite offsets keep the two numbers from landing on each other.
+    """
+    axis.scatter([x], [y], marker="*", s=140, zorder=5, label=legend)
+    axis.annotate(
+        text,
+        xy=(x, y),
+        xytext=(-6, y_offset),
+        textcoords="offset points",
+        ha="right",
+        va="center",
+        fontsize=8,
+        annotation_clip=False,
+    )
+
+
 def plot_accuracy(metrics, updates, evals, update_to_forwards, path: Path):
     """Minibatch accuracy, full training pool, test pool, and the two baselines.
 
     The full-pool and test points sit at the probe-forward count of that
     update. Those forwards are not themselves probe forwards. Final scores
-    are starred when the pickle recorded them.
+    are starred when the pickle recorded them, with the number written on
+    the marker.
     """
     figure, axis = plt.subplots(figsize=(8, 4.5))
     axis.plot(
@@ -134,14 +155,8 @@ def plot_accuracy(metrics, updates, evals, update_to_forwards, path: Path):
     final = metrics.get("final") or None
     if final and final.get("update") in update_to_forwards:
         x = update_to_forwards[final["update"]]
-        axis.scatter(
-            [x], [final["train_accuracy"]],
-            marker="*", s=140, zorder=5, label="final train",
-        )
-        axis.scatter(
-            [x], [final["test_accuracy"]],
-            marker="*", s=140, zorder=5, label="final test",
-        )
+        _mark_final(axis, x, final["train_accuracy"], "final train", f"{final['train_accuracy']:.4f}", 10)
+        _mark_final(axis, x, final["test_accuracy"], "final test", f"{final['test_accuracy']:.4f}", -10)
     axis.set_xlabel("probe forward passes")
     axis.set_ylabel("accuracy")
     axis.legend()
@@ -161,8 +176,21 @@ def _xy(rows, update_to_forwards, y_key):
     return xs, ys
 
 
-def plot_curve(updates, evals, update_to_forwards, y_key, test_key, ylabel, path: Path):
-    """Train is one point per update. Test exists only on eval updates."""
+def _loss_at(rows, update, key):
+    """Value recorded for this update, or None if that pass was not stored."""
+    for row in reversed(rows):
+        if row.get("update") == update and key in row:
+            return row[key]
+    return None
+
+
+def plot_curve(updates, evals, update_to_forwards, y_key, test_key, ylabel, path: Path, metrics=None):
+    """Train is one point per update. Test exists only on eval updates.
+
+    On the loss plot, the starred values are the final full-pool losses.
+    metrics["final"] stores accuracies only, so the losses are read from
+    the train-pool and test records at that same update.
+    """
     train_x = [row["forward_passes_total"] for row in updates]
     train_y = [row[y_key] for row in updates]
     test_x = []
@@ -174,9 +202,18 @@ def plot_curve(updates, evals, update_to_forwards, y_key, test_key, ylabel, path
         test_y.append(row[test_key])
 
     figure, axis = plt.subplots(figsize=(8, 4.5))
-    axis.plot(train_x, train_y, label="train")
+    axis.plot(train_x, train_y, label="train minibatch")
     if test_x:
         axis.plot(test_x, test_y, marker="o", linestyle="none", label="test")
+    final = (metrics or {}).get("final") or None
+    if ylabel == "loss" and final and final.get("update") in update_to_forwards:
+        x = update_to_forwards[final["update"]]
+        train_loss = _loss_at(metrics.get("train_pool_evals") or [], final["update"], "train_pool_loss")
+        test_loss = _loss_at(evals, final["update"], "test_loss")
+        if train_loss is not None:
+            _mark_final(axis, x, train_loss, "final train", f"{train_loss:.6f}", 10)
+        if test_loss is not None:
+            _mark_final(axis, x, test_loss, "final test", f"{test_loss:.6f}", -10)
     axis.set_xlabel("probe forward passes")
     axis.set_ylabel(ylabel)
     axis.legend()
@@ -256,7 +293,7 @@ def plot_step_l2_before(updates: list[dict], path: Path):
     plt.close(figure)
 
 
-def write_summary(updates, ratios, lower, upper, test_points, path: Path):
+def write_summary(updates, ratios, lower, upper, test_points, metrics, evals, path: Path):
     outlier_rows = [
         row
         for row in updates
@@ -271,6 +308,16 @@ def write_summary(updates, ratios, lower, upper, test_points, path: Path):
         f"IQR fence: [{lower:.6g}, {upper:.6g}]",
         f"outliers: {len(outlier_rows)}",
     ]
+    final = metrics.get("final") or None
+    if final:
+        lines.append(f"final train accuracy: {final['train_accuracy']:.4f}")
+        lines.append(f"final test accuracy: {final['test_accuracy']:.4f}")
+        train_loss = _loss_at(metrics.get("train_pool_evals") or [], final.get("update"), "train_pool_loss")
+        test_loss = _loss_at(evals, final.get("update"), "test_loss")
+        if train_loss is not None:
+            lines.append(f"final train loss: {train_loss:.6f}")
+        if test_loss is not None:
+            lines.append(f"final test loss: {test_loss:.6f}")
     for row in outlier_rows:
         lines.append(
             f"  update {row['update']} forwards {row['forward_passes_total']} "
@@ -295,12 +342,13 @@ def analyze(pickle_path: Path, debug_dir: Path):
     test_points = plot_curve(
         updates, evals, lookup, "train_loss", "test_loss", "loss",
         run_dir / "loss_vs_forwards.png",
+        metrics,
     )
     plot_accuracy(metrics, updates, evals, lookup, run_dir / "accuracy_vs_forwards.png")
     plot_derivatives(updates, run_dir / "directional_derivatives.png")
     plot_derivatives_vs_forwards(updates, run_dir / "directional_derivatives_vs_forwards.png")
     plot_step_l2_before(updates, run_dir / "step_l2_before_vs_forwards.png")
-    write_summary(updates, ratios, lower, upper, test_points, run_dir / "summary.txt")
+    write_summary(updates, ratios, lower, upper, test_points, metrics, evals, run_dir / "summary.txt")
     print(f"wrote plots to {run_dir}")
 
 

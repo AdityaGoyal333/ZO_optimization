@@ -41,17 +41,20 @@ DATASETS = {
         "text_b": None,
         "label": "label",
         "num_labels": 2,
+        "prompt": "it_was",
+        "label_words": ["terrible", "great"],
     },
-    
     "sst5": {
     "path": "SetFit/sst5",
     "config": None,
     "train_split": "train",
     "test_split": "test",
-    "text_a": "text",
-    "text_b": None,
-    "label": "label",
-    "num_labels": 5,
+        "text_a": "text",
+        "text_b": None,
+        "label": "label",
+        "num_labels": 5,
+        "prompt": "it_was",
+        "label_words": ["terrible", "bad", "okay", "good", "great"],
     },
     
     
@@ -64,6 +67,8 @@ DATASETS = {
         "text_b": None,
         "label": "label",
         "num_labels": 2,
+        "prompt": "this_is",
+        "label_words": ["incorrect", "correct"],
     },
     "mrpc": {
         "path": "nyu-mll/glue",
@@ -74,6 +79,8 @@ DATASETS = {
         "text_b": "sentence2",
         "label": "label",
         "num_labels": 2,
+        "prompt": "pair",
+        "label_words": ["No", "Yes"],
     },
     "qqp": {
         "path": "nyu-mll/glue",
@@ -84,6 +91,8 @@ DATASETS = {
         "text_b": "question2",
         "label": "label",
         "num_labels": 2,
+        "prompt": "pair",
+        "label_words": ["No", "Yes"],
     },
     "mnli": {
         "path": "nyu-mll/glue",
@@ -94,6 +103,9 @@ DATASETS = {
         "text_b": "hypothesis",
         "label": "label",
         "num_labels": 3,
+        # Hugging Face order is entailment, neutral, contradiction.
+        "prompt": "nli",
+        "label_words": ["Yes", "Maybe", "No"],
     },
     "qnli": {
         "path": "nyu-mll/glue",
@@ -104,6 +116,8 @@ DATASETS = {
         "text_b": "sentence",
         "label": "label",
         "num_labels": 2,
+        "prompt": "nli",
+        "label_words": ["Yes", "No"],
     },
     "rte": {
         "path": "nyu-mll/glue",
@@ -114,6 +128,8 @@ DATASETS = {
         "text_b": "sentence2",
         "label": "label",
         "num_labels": 2,
+        "prompt": "nli",
+        "label_words": ["Yes", "No"],
     },
     "wnli": {
         "path": "nyu-mll/glue",
@@ -124,6 +140,8 @@ DATASETS = {
         "text_b": "sentence2",
         "label": "label",
         "num_labels": 2,
+        "prompt": "nli",
+        "label_words": ["No", "Yes"],
     },
     "snli": {
         "path": "stanfordnlp/snli",
@@ -134,6 +152,8 @@ DATASETS = {
         "text_b": "hypothesis",
         "label": "label",
         "num_labels": 3,
+        "prompt": "nli",
+        "label_words": ["Yes", "Maybe", "No"],
     },
     "trec": {
         "path": "SetFit/trec",
@@ -144,6 +164,8 @@ DATASETS = {
         "text_b": None,
         "label": "label",
         "num_labels": 6,
+        "prompt": "trec",
+        "label_words": ["Description", "Entity", "Expression", "Human", "Location", "Number"],
     },
 }
 
