@@ -139,11 +139,21 @@ def run_pipeline(
             "excluded": excluded,
             "flush_every": constants.FLUSH_EVERY,
             "eval_every": constants.EVAL_EVERY,
+            "train_pool_eval_every": constants.TRAIN_POOL_EVAL_EVERY,
+            "num_labels": dataset_spec["num_labels"],
+            "uniform_random_accuracy": 1.0 / dataset_spec["num_labels"],
+            "prevalence_random_accuracy": _prevalence_accuracy(test_rows),
             "scale_rule": "d / realized_directions",
         },
         "updates": [],
         "evals": [],
+        "train_pool_evals": [],
+        "final": None,
     }
+    print(
+        f"uniform random accuracy: {metrics['config']['uniform_random_accuracy']:.4f} "
+        f"prevalence random accuracy: {metrics['config']['prevalence_random_accuracy']:.4f}"
+    )
     # Write once before training so the config exists even if step 1 fails.
     flush_outputs(metrics, model, output_path)
 
@@ -187,6 +197,7 @@ def run_pipeline(
                     f"forwards_total={forward_total} "
                     f"scale={record['scale']:.6g} "
                     f"grad_l2={record['grad_l2']:.6g} "
+                    f"step_l2_before={record['step_l2_before']:.6g} "
                     f"step_l2={record['step_l2']:.6g} "
                     f"weight_l2={record['weight_l2']:.6g} "
                     f"step_to_weight_l2={record['step_to_weight_l2']:.6g} "
@@ -200,29 +211,86 @@ def run_pipeline(
                     + _format_floats(record["directional_derivatives"])
                 )
 
-                # Score the fixed test pool. These forwards are not counted.
+                # Full fixed training pool. Not a probe forward.
+                if update % constants.TRAIN_POOL_EVAL_EVERY == 0:
+                    _record_train_pool(model, train_loader, device, update, metrics)
+
+                # Fixed test pool, less often. Not a probe forward.
                 if update % constants.EVAL_EVERY == 0:
-                    test_loss, test_accuracy, test_count = evaluate(model, test_loader, device)
-                    evaluation = {
-                        "update": update,
-                        "test_loss": test_loss,
-                        "test_accuracy": test_accuracy,
-                        "test_examples": test_count,
-                    }
-                    metrics["evals"].append(evaluation)
-                    print(
-                        f"eval update={update} test_loss={test_loss:.6f} "
-                        f"test_acc={test_accuracy:.4f} test_examples={test_count}"
-                    )
+                    _record_test(model, test_loader, device, update, metrics)
 
                 if update % constants.FLUSH_EVERY == 0:
                     flush_outputs(metrics, model, output_path)
+        if update > 0:
+            _record_final(model, train_loader, test_loader, device, update, metrics)
     finally:
         # Also runs on a crash or Ctrl-C, so the last updates are not lost.
         flush_outputs(metrics, model, output_path)
 
     print(f"finished updates={update} probe_forwards={forward_total}")
     return metrics
+
+
+def _prevalence_accuracy(rows: list[dict]) -> float:
+    """Expected accuracy of guessing with the fixed test pool's class shares.
+
+    If class i has share p_i, a predictor that guesses i with probability p_i
+    is correct with probability sum_i p_i^2.
+    """
+    counts: dict[int, int] = {}
+    for row in rows:
+        label = int(row["label"])
+        counts[label] = counts.get(label, 0) + 1
+    total = sum(counts.values())
+    if total == 0:
+        return 0.0
+    return sum((count / total) ** 2 for count in counts.values())
+
+
+def _record_train_pool(model, loader, device, update, metrics):
+    loss, accuracy, count = evaluate(model, loader, device)
+    metrics["train_pool_evals"].append({
+        "update": update,
+        "train_pool_loss": loss,
+        "train_pool_accuracy": accuracy,
+        "train_pool_examples": count,
+    })
+    print(
+        f"train-pool update={update} loss={loss:.6f} "
+        f"acc={accuracy:.4f} examples={count}"
+    )
+
+
+def _record_test(model, loader, device, update, metrics):
+    loss, accuracy, count = evaluate(model, loader, device)
+    metrics["evals"].append({
+        "update": update,
+        "test_loss": loss,
+        "test_accuracy": accuracy,
+        "test_examples": count,
+    })
+    print(
+        f"eval update={update} test_loss={loss:.6f} "
+        f"test_acc={accuracy:.4f} test_examples={count}"
+    )
+
+
+def _record_final(model, train_loader, test_loader, device, update, metrics):
+    """Score both fixed pools at the end if this update was not just scored."""
+    if not metrics["train_pool_evals"] or metrics["train_pool_evals"][-1]["update"] != update:
+        _record_train_pool(model, train_loader, device, update, metrics)
+    if not metrics["evals"] or metrics["evals"][-1]["update"] != update:
+        _record_test(model, test_loader, device, update, metrics)
+    final = {
+        "update": update,
+        "train_accuracy": metrics["train_pool_evals"][-1]["train_pool_accuracy"],
+        "test_accuracy": metrics["evals"][-1]["test_accuracy"],
+    }
+    metrics["final"] = final
+    print(
+        f"final train_acc={final['train_accuracy']:.4f} "
+        f"test_acc={final['test_accuracy']:.4f}"
+    )
 
 
 def _experiment_stem(config: dict) -> str:

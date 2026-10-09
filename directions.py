@@ -16,7 +16,6 @@ in a function that computes it (see forward.zo_step).
 import math
 from dataclasses import dataclass
 import torch
-import constants
 
 
 @dataclass
@@ -40,13 +39,12 @@ class MatrixLayer:
     rank_cap: int
 
 
-def svd_factors(factor_a: torch.Tensor, factor_b: torch.Tensor, rel_tol: float):
-    """Return U (rows x r_num), V (cols x r_num), and r_num.
+def svd_factors(factor_a: torch.Tensor, factor_b: torch.Tensor):
+    """Return U (rows x r), V (cols x r), and r.
 
-    A B^T = U diag(s) V^T for the kept components. The pieces used later
-    are the singular vectors, not the singular values, so each u v^T has
-    Frobenius norm 1. Components whose singular value is numerical junk
-    are dropped, so r_num can be smaller than the width of A and B.
+    r is the width of A and B, which is this parameter's rank cap. Every
+    singular vector is kept. The pieces used later are those vectors, not
+    the singular values, so each u v^T has Frobenius norm 1.
     """
     # Thin SVD of each factor. Cheap: both are tall with only r columns,
     # so the full rows x cols product is never formed.
@@ -57,32 +55,10 @@ def svd_factors(factor_a: torch.Tensor, factor_b: torch.Tensor, rel_tol: float):
     middle = (left_s[:, None] * left_vh) @ (right_vh.transpose(0, 1) * right_s[None, :])
     mid_u, mid_s, mid_vh = torch.linalg.svd(middle, full_matrices=False)
 
-    # Rotate the factor bases by M's singular vectors and keep only the
-    # components with a real singular value.
-    kept = _leading_singular_count(mid_s, rel_tol)
-    direction_u = left_u @ mid_u[:, :kept]
-    direction_v = right_u @ mid_vh.transpose(0, 1)[:, :kept]
-    return direction_u, direction_v, kept
-
-
-def _leading_singular_count(singular_values: torch.Tensor, rel_tol: float) -> int:
-    """Count leading singular values above rel_tol times the largest one.
-
-    torch.linalg.svd sorts singular values in descending order, so the
-    first value at or below the cutoff ends the count.
-    """
-    if singular_values.numel() == 0:
-        return 0
-    largest = singular_values[0].abs()
-    if largest.item() == 0.0:
-        return 0
-    limit = rel_tol * largest
-    kept = 0
-    for value in singular_values:
-        if value.abs() <= limit:
-            break
-        kept += 1
-    return kept
+    # Every component of M is kept. A small singular value is not a reason to drop it.
+    direction_u = left_u @ mid_u
+    direction_v = right_u @ mid_vh.transpose(0, 1)
+    return direction_u, direction_v, int(mid_s.numel())
 
 
 def collect_matrices(model: torch.nn.Module, requested_rank: int):
@@ -137,7 +113,7 @@ def collect_matrices(model: torch.nn.Module, requested_rank: int):
     return included, total, excluded
 
 
-def sample_frames(layers: list[MatrixLayer], step_seed: int, rel_tol: float):
+def sample_frames(layers: list[MatrixLayer], step_seed: int):
     """Draw A, B ~ N(0, I) for every matrix from one step seed.
 
     One stored seed regenerates the whole structured perturbation.
@@ -155,7 +131,7 @@ def sample_frames(layers: list[MatrixLayer], step_seed: int, rel_tol: float):
     for layer in layers:
         factor_a = torch.randn(layer.rows, layer.rank_cap, generator=generator)
         factor_b = torch.randn(layer.cols, layer.rank_cap, generator=generator)
-        frames.append(svd_factors(factor_a, factor_b, rel_tol))
+        frames.append(svd_factors(factor_a, factor_b))
     return frames
 
 
@@ -240,10 +216,14 @@ def probe_coefficients(layers, frames, norms, epsilon: float, loss_fn):
     return differences, coefficients
 
 
-def apply_resolved_update(layers, frames, norms, coefficients, parameter_count: int, learning_rate: float):
-    """Step by (d / r') * lr along the sum of c_i q_i.
+def apply_resolved_update(
+    layers, frames, norms, coefficients, parameter_count: int, learning_rate: float, clip_factor: float = 1.0,
+):
+    """Step by (d / r') * lr * clip_factor along the sum of c_i q_i.
 
-    Returns the scale actually used. A draw with no surviving direction
+    clip_factor is 1 when the step is inside the length cap, and smaller
+    when the step would move the weights by more than that cap.
+    Returns the scale d/r' actually used. A draw with no surviving direction
     does not move the weights and returns 0.
     """
     # r' is the number of directions that were actually probed.
@@ -260,7 +240,7 @@ def apply_resolved_update(layers, frames, norms, coefficients, parameter_count: 
                 layers,
                 frames,
                 index,
-                -scale * learning_rate * coefficient,
+                -scale * learning_rate * clip_factor * coefficient,
                 norm,
             )
     return scale
@@ -271,6 +251,6 @@ def build_step_directions(layers: list[MatrixLayer], step_seed: int):
 
     Returns (frames, norms). len(norms) is r' for this step.
     """
-    frames = sample_frames(layers, step_seed, constants.SINGULAR_VALUE_REL_TOL)
+    frames = sample_frames(layers, step_seed)
     norms = direction_norms(layers, frames)
     return frames, norms

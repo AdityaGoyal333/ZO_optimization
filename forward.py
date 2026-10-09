@@ -12,6 +12,7 @@ import math
 
 import torch
 
+import constants
 from directions import apply_resolved_update, build_step_directions, probe_coefficients
 
 
@@ -51,11 +52,15 @@ def zo_step(model, batch, layers, parameter_count, requested_rank, epsilon, lear
     # Length of the weights before the step. The probes restore them first.
     weight_l2 = _participating_weight_l2(layers)
     grad_l2 = math.sqrt(sum(coefficient * coefficient for coefficient in coefficients))
-    scale = apply_resolved_update(
-        layers, frames, norms, coefficients, parameter_count, learning_rate
+    # ||Δθ|| = (d / r') * lr * ||ĝ|| before any clipping.
+    realized = len(norms)
+    scale = parameter_count / realized if realized else 0.0
+    step_l2_before = scale * learning_rate * grad_l2
+    clip_factor = _clip_factor(step_l2_before, weight_l2)
+    apply_resolved_update(
+        layers, frames, norms, coefficients, parameter_count, learning_rate, clip_factor,
     )
-    # ||Δθ|| = (d / r') * lr * ||ĝ||, and ||ĝ|| = sqrt(sum c_i^2) because the q_i are orthonormal.
-    step_l2 = scale * learning_rate * grad_l2
+    step_l2 = step_l2_before * clip_factor
     step_to_weight_l2 = step_l2 / weight_l2 if weight_l2 > 0.0 else 0.0
 
     # Logged after the step, on the same batch. Not a probe forward.
@@ -78,6 +83,7 @@ def zo_step(model, batch, layers, parameter_count, requested_rank, epsilon, lear
         "loss_differences": differences,
         "directional_derivatives": coefficients,
         "grad_l2": grad_l2,
+        "step_l2_before": step_l2_before,
         "step_l2": step_l2,
         "weight_l2": weight_l2,
         "step_to_weight_l2": step_to_weight_l2,
@@ -106,6 +112,17 @@ def evaluate(model, loader, device) -> tuple[float, float, int]:
     if count == 0:
         raise RuntimeError("Evaluation loader produced no examples.")
     return total_loss / count, correct / count, count
+
+
+def _clip_factor(step_l2_before: float, weight_l2: float) -> float:
+    """Scale the step down so step_l2 / weight_l2 stays within the cap.
+
+    A step already inside the cap is left unchanged.
+    """
+    cap = constants.MAX_STEP_TO_WEIGHT_L2 * weight_l2
+    if step_l2_before > cap and step_l2_before > 0.0:
+        return cap / step_l2_before
+    return 1.0
 
 
 def _participating_weight_l2(layers) -> float:

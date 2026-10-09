@@ -19,7 +19,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 
-DEBUG_DIR = Path(__file__).resolve().parent / "debugging"
+DEBUG_DIR = Path(__file__).resolve().parent / "debugging_gradientclipping"
 
 
 def load_metrics(path: Path) -> dict:
@@ -35,6 +35,27 @@ def load_metrics(path: Path) -> dict:
             f"{path} is missing {missing}. It was written before those fields existed."
         )
     return metrics
+
+
+def _hist_bins(values) -> int:
+    """Bin count NumPy can actually place inside the data range.
+
+    Clipped ratios sit on 0.0015 and differ only by rounding. That span is
+    too small for tens of finite edges, so those series get one bin.
+    """
+    array = np.asarray(values, dtype=float)
+    array = array[np.isfinite(array)]
+    if array.size == 0:
+        return 1
+    low = float(np.min(array))
+    high = float(np.max(array))
+    requested = min(40, max(5, array.size // 2))
+    if low == high:
+        return 1
+    edges = np.linspace(low, high, requested + 1)
+    if np.any(edges[:-1] >= edges[1:]):
+        return 1
+    return requested
 
 
 def iqr_bounds(values: np.ndarray) -> tuple[float, float]:
@@ -54,7 +75,7 @@ def plot_step_ratio(updates: list[dict], lower: float, upper: float, path: Path)
     outlier = (ratios < lower) | (ratios > upper)
 
     figure, axes = plt.subplots(2, 1, figsize=(8, 7))
-    axes[0].hist(ratios, bins=min(40, max(5, len(ratios) // 2)), color="steelblue")
+    axes[0].hist(ratios, bins=_hist_bins(ratios), color="steelblue")
     axes[0].axvline(lower, color="crimson", linestyle="--", label="IQR fence")
     axes[0].axvline(upper, color="crimson", linestyle="--")
     axes[0].set_xlabel("step_l2 / weight_l2")
@@ -71,6 +92,73 @@ def plot_step_ratio(updates: list[dict], lower: float, upper: float, path: Path)
     figure.tight_layout()
     figure.savefig(path)
     plt.close(figure)
+
+
+def plot_accuracy(metrics, updates, evals, update_to_forwards, path: Path):
+    """Minibatch accuracy, full training pool, test pool, and the two baselines.
+
+    The full-pool and test points sit at the probe-forward count of that
+    update. Those forwards are not themselves probe forwards. Final scores
+    are starred when the pickle recorded them.
+    """
+    figure, axis = plt.subplots(figsize=(8, 4.5))
+    axis.plot(
+        [row["forward_passes_total"] for row in updates],
+        [row["train_accuracy"] for row in updates],
+        label="train minibatch",
+        alpha=0.7,
+    )
+    pool = metrics.get("train_pool_evals") or []
+    pool_x, pool_y = _xy(pool, update_to_forwards, "train_pool_accuracy")
+    if pool_x:
+        axis.plot(pool_x, pool_y, marker="o", label="train pool")
+    test_x, test_y = _xy(evals, update_to_forwards, "test_accuracy")
+    if test_x:
+        axis.plot(test_x, test_y, marker="o", linestyle="none", label="test")
+
+    config = metrics.get("config") or {}
+    if "uniform_random_accuracy" in config:
+        axis.axhline(
+            config["uniform_random_accuracy"],
+            color="gray",
+            linestyle="--",
+            label="uniform 1/C",
+        )
+    if "prevalence_random_accuracy" in config:
+        axis.axhline(
+            config["prevalence_random_accuracy"],
+            color="black",
+            linestyle=":",
+            label="prevalence sum p^2",
+        )
+    final = metrics.get("final") or None
+    if final and final.get("update") in update_to_forwards:
+        x = update_to_forwards[final["update"]]
+        axis.scatter(
+            [x], [final["train_accuracy"]],
+            marker="*", s=140, zorder=5, label="final train",
+        )
+        axis.scatter(
+            [x], [final["test_accuracy"]],
+            marker="*", s=140, zorder=5, label="final test",
+        )
+    axis.set_xlabel("probe forward passes")
+    axis.set_ylabel("accuracy")
+    axis.legend()
+    figure.tight_layout()
+    figure.savefig(path)
+    plt.close(figure)
+
+
+def _xy(rows, update_to_forwards, y_key):
+    xs = []
+    ys = []
+    for row in rows:
+        if row["update"] not in update_to_forwards or y_key not in row:
+            continue
+        xs.append(update_to_forwards[row["update"]])
+        ys.append(row[y_key])
+    return xs, ys
 
 
 def plot_curve(updates, evals, update_to_forwards, y_key, test_key, ylabel, path: Path):
@@ -115,7 +203,7 @@ def plot_derivatives(updates: list[dict], path: Path):
     if width == 1:
         axes = [axes]
     for index, (axis, values) in enumerate(zip(axes, columns)):
-        axis.hist(values, bins=min(40, max(5, len(values) // 2)), color="seagreen")
+        axis.hist(values, bins=_hist_bins(values), color="seagreen")
         axis.set_ylabel(f"direction {index}")
     axes[-1].set_xlabel("directional derivative c_i")
     figure.suptitle("Directional derivatives by direction")
@@ -142,6 +230,27 @@ def plot_derivatives_vs_forwards(updates: list[dict], path: Path):
         axis.set_ylabel(f"direction {index}")
     axes[-1].set_xlabel("probe forward passes")
     figure.suptitle("Directional derivatives versus forward passes")
+    figure.tight_layout()
+    figure.savefig(path)
+    plt.close(figure)
+
+
+def plot_step_l2_before(updates: list[dict], path: Path):
+    """Before-clip step length, drawn only when the pickle recorded it.
+
+    The after-clip length is on the same axes when that field is present,
+    so a clipped run shows the cap taking effect.
+    """
+    if "step_l2_before" not in updates[0]:
+        return
+    xs = [row["forward_passes_total"] for row in updates]
+    figure, axis = plt.subplots(figsize=(8, 4.5))
+    axis.plot(xs, [row["step_l2_before"] for row in updates], label="before clip")
+    if "step_l2" in updates[0]:
+        axis.plot(xs, [row["step_l2"] for row in updates], label="after clip")
+    axis.set_xlabel("probe forward passes")
+    axis.set_ylabel("step L2")
+    axis.legend()
     figure.tight_layout()
     figure.savefig(path)
     plt.close(figure)
@@ -187,12 +296,10 @@ def analyze(pickle_path: Path, debug_dir: Path):
         updates, evals, lookup, "train_loss", "test_loss", "loss",
         run_dir / "loss_vs_forwards.png",
     )
-    plot_curve(
-        updates, evals, lookup, "train_accuracy", "test_accuracy", "accuracy",
-        run_dir / "accuracy_vs_forwards.png",
-    )
+    plot_accuracy(metrics, updates, evals, lookup, run_dir / "accuracy_vs_forwards.png")
     plot_derivatives(updates, run_dir / "directional_derivatives.png")
     plot_derivatives_vs_forwards(updates, run_dir / "directional_derivatives_vs_forwards.png")
+    plot_step_l2_before(updates, run_dir / "step_l2_before_vs_forwards.png")
     write_summary(updates, ratios, lower, upper, test_points, run_dir / "summary.txt")
     print(f"wrote plots to {run_dir}")
 
