@@ -23,9 +23,13 @@ DATALOADER_SEED = 42
 # FZOO draws each step's perturbation seed from this range.
 PERTURBATION_SEED_MODULUS = 1_000_000_000
 
-# Longer inputs are truncated by the tokenizer. 512 is the RoBERTa/BERT limit.
-MAX_SEQUENCE_LENGTH = 512
+# Truncate prompts longer than this many tokens. A batch is still padded
+# only to its own longest sequence, not out to this length.
+MAX_SEQUENCE_LENGTH = 256
+
+# RoBERTa and BERT cannot take a longer sequence than this.
+MODEL_MAX_SEQUENCE_LENGTH = 512
 
 # The written step cannot be longer than this fraction of the current weights.
 # step_l2 / weight_l2 after clipping stays at or below this value.
-MAX_STEP_TO_WEIGHT_L2 = 0.003
+MAX_STEP_TO_WEIGHT_L2 = 0.00015

@@ -60,7 +60,7 @@ def load_hf_model(hf_model_name: str, tokenizer, label_words: list[str]):
 
     model = AutoModelForMaskedLM.from_pretrained(
         hf_model_name,
-        torch_dtype=torch.float32,
+        dtype=torch.float32,
         low_cpu_mem_usage=True,
     )
     if tokenizer.pad_token is None:
@@ -164,8 +164,12 @@ def sample_test_rows(dataset, spec: dict, test_size: int, rng: np.random.Generat
     return _materialize(dataset, picked, spec)
 
 
-def make_collate(tokenizer, spec: dict):
-    """Tokenize the mask prompt. Class ids are not model inputs."""
+def make_collate(tokenizer, spec: dict, max_length: int):
+    """Tokenize the mask prompt. Class ids are not model inputs.
+
+    padding=True pads each batch to its own longest row. max_length only
+    cuts a prompt that is longer than that.
+    """
 
     def collate(rows: list[dict]) -> dict:
         texts = [prompt_text(row, spec, tokenizer.mask_token) for row in rows]
@@ -173,7 +177,7 @@ def make_collate(tokenizer, spec: dict):
             texts,
             padding=True,
             truncation=True,
-            max_length=constants.MAX_SEQUENCE_LENGTH,
+            max_length=max_length,
             return_tensors="pt",
         )
         mask_hits = encoded["input_ids"] == tokenizer.mask_token_id
@@ -187,7 +191,9 @@ def make_collate(tokenizer, spec: dict):
     return collate
 
 
-def make_loader(rows: list[dict], tokenizer, spec: dict, batch_size: int, shuffle: bool) -> DataLoader:
+def make_loader(
+    rows: list[dict], tokenizer, spec: dict, batch_size: int, shuffle: bool, max_length: int,
+) -> DataLoader:
     """Batch a fixed pool. Shuffling uses DATALOADER_SEED, not the run seed.
 
     drop_last is False, so a batch size larger than the pool gives one
@@ -204,7 +210,7 @@ def make_loader(rows: list[dict], tokenizer, spec: dict, batch_size: int, shuffl
         shuffle=shuffle,
         drop_last=False,
         generator=generator,
-        collate_fn=make_collate(tokenizer, spec),
+        collate_fn=make_collate(tokenizer, spec, max_length),
     )
 
 

@@ -185,10 +185,11 @@ def _loss_at(rows, update, key):
 
 
 def plot_curve(updates, evals, update_to_forwards, y_key, test_key, ylabel, path: Path, metrics=None):
-    """Train is one point per update. Test exists only on eval updates.
+    """Train minibatch is one point per update. Test exists only on eval updates.
 
-    On the loss plot, the starred values are the final full-pool losses.
-    metrics["final"] stores accuracies only, so the losses are read from
+    On the loss plot, the full training pool is a third curve, from
+    train_pool_evals. The starred values are the final full-pool losses.
+    metrics["final"] stores accuracies only, so those losses are read from
     the train-pool and test records at that same update.
     """
     train_x = [row["forward_passes_total"] for row in updates]
@@ -203,6 +204,17 @@ def plot_curve(updates, evals, update_to_forwards, y_key, test_key, ylabel, path
 
     figure, axis = plt.subplots(figsize=(8, 4.5))
     axis.plot(train_x, train_y, label="train minibatch")
+    # Full fixed training pool. Same x lookup as the test points: the
+    # probe-forward count at that update, not the forwards spent scoring it.
+    # Only the loss plot has this series. train_pool_loss is the field.
+    if ylabel == "loss":
+        pool_x, pool_y = _xy(
+            (metrics or {}).get("train_pool_evals") or [],
+            update_to_forwards,
+            "train_pool_loss",
+        )
+        if pool_x:
+            axis.plot(pool_x, pool_y, marker="o", label="train pool")
     if test_x:
         axis.plot(test_x, test_y, marker="o", linestyle="none", label="test")
     final = (metrics or {}).get("final") or None
@@ -223,16 +235,26 @@ def plot_curve(updates, evals, update_to_forwards, y_key, test_key, ylabel, path
     return len(test_x)
 
 
-def plot_derivatives(updates: list[dict], path: Path):
-    """Pool c_i across updates. Direction 0 is the only one that includes vectors."""
-    width = max(len(row["directional_derivatives"]) for row in updates)
+def plot_derivatives(
+    updates: list[dict],
+    path: Path,
+    value_key: str = "directional_derivatives",
+    series_title: str = "Directional derivatives by direction",
+    xlabel: str = "directional derivative c_i",
+):
+    """Pool one scalar per direction across updates.
+
+    Direction 0 is the only one that includes vectors. value_key selects the
+    probe estimate or, for an Adam pickle, the true projection q_i^T grad L.
+    """
+    width = max(len(row[value_key]) for row in updates)
     columns = []
     for index in range(width):
         columns.append(
             [
-                row["directional_derivatives"][index]
+                row[value_key][index]
                 for row in updates
-                if len(row["directional_derivatives"]) > index
+                if len(row[value_key]) > index
             ]
         )
 
@@ -242,16 +264,21 @@ def plot_derivatives(updates: list[dict], path: Path):
     for index, (axis, values) in enumerate(zip(axes, columns)):
         axis.hist(values, bins=_hist_bins(values), color="seagreen")
         axis.set_ylabel(f"direction {index}")
-    axes[-1].set_xlabel("directional derivative c_i")
-    figure.suptitle("Directional derivatives by direction")
+    axes[-1].set_xlabel(xlabel)
+    figure.suptitle(series_title)
     figure.tight_layout()
     figure.savefig(path)
     plt.close(figure)
 
 
-def plot_derivatives_vs_forwards(updates: list[dict], path: Path):
-    """c_i at each update, against the probe-forward count."""
-    width = max(len(row["directional_derivatives"]) for row in updates)
+def plot_derivatives_vs_forwards(
+    updates: list[dict],
+    path: Path,
+    value_key: str = "directional_derivatives",
+    series_title: str = "Directional derivatives versus forward passes",
+):
+    """One curve per direction index, against the probe-forward count."""
+    width = max(len(row[value_key]) for row in updates)
     figure, axes = plt.subplots(width, 1, figsize=(8, 2.2 * width), sharex=True)
     if width == 1:
         axes = [axes]
@@ -259,35 +286,147 @@ def plot_derivatives_vs_forwards(updates: list[dict], path: Path):
         xs = []
         ys = []
         for row in updates:
-            if len(row["directional_derivatives"]) <= index:
+            if len(row[value_key]) <= index:
                 continue
             xs.append(row["forward_passes_total"])
-            ys.append(row["directional_derivatives"][index])
+            ys.append(row[value_key][index])
         axis.plot(xs, ys)
         axis.set_ylabel(f"direction {index}")
     axes[-1].set_xlabel("probe forward passes")
-    figure.suptitle("Directional derivatives versus forward passes")
+    figure.suptitle(series_title)
+    figure.tight_layout()
+    figure.savefig(path)
+    plt.close(figure)
+
+
+def _rank_label(index: int, width: int) -> str:
+    """Name of the index-th value after sorting one update from large to small."""
+    if index == 0:
+        return "largest"
+    if index == width - 1:
+        return "smallest"
+    teen = 10 <= (index + 1) % 100 <= 20
+    suffix = "th" if teen else {1: "st", 2: "nd", 3: "rd"}.get((index + 1) % 10, "th")
+    return f"{index + 1}{suffix} largest"
+
+
+def _derivatives_by_size(
+    updates: list[dict], value_key: str = "directional_derivatives"
+) -> list[list[tuple[int, float]]]:
+    """One series per rank. Series 0 is the largest value at each update.
+
+    Each update is sorted on its own. A point in series k can come from a
+    different q_i than the point before it.
+    """
+    width = max(len(row[value_key]) for row in updates)
+    series = [[] for _ in range(width)]
+    for row in updates:
+        ordered = sorted(row[value_key], reverse=True)
+        for index, value in enumerate(ordered):
+            series[index].append((row["forward_passes_total"], value))
+    return series
+
+
+def plot_derivatives_by_size(
+    updates: list[dict],
+    path: Path,
+    value_key: str = "directional_derivatives",
+    series_title: str = "Directional derivatives from largest to smallest",
+):
+    """Histogram of the largest value across updates, then the next, down to the smallest."""
+    series = _derivatives_by_size(updates, value_key)
+    width = len(series)
+    # sharey keeps the count axis identical, so a tall bar means the same
+    # number of updates in every panel.
+    figure, axes = plt.subplots(width, 1, figsize=(8, 2.2 * width), sharex=True, sharey=True)
+    if width == 1:
+        axes = [axes]
+    for index, (axis, points) in enumerate(zip(axes, series)):
+        values = [value for _, value in points]
+        axis.hist(values, bins=_hist_bins(values), color="seagreen")
+        axis.set_ylabel(_rank_label(index, width))
+    axes[-1].set_xlabel("directional derivative")
+    figure.suptitle(series_title)
+    figure.tight_layout()
+    figure.savefig(path)
+    plt.close(figure)
+
+
+def plot_derivatives_by_size_vs_forwards(
+    updates: list[dict],
+    path: Path,
+    value_key: str = "directional_derivatives",
+    series_title: str = "Directional derivatives from largest to smallest",
+):
+    """Largest value versus probe forwards, then the next, down to the smallest."""
+    series = _derivatives_by_size(updates, value_key)
+    width = len(series)
+    # sharey keeps one derivative scale, so the smallest panel is not
+    # stretched to look as tall as the largest.
+    figure, axes = plt.subplots(width, 1, figsize=(8, 2.2 * width), sharex=True, sharey=True)
+    if width == 1:
+        axes = [axes]
+    for index, (axis, points) in enumerate(zip(axes, series)):
+        axis.plot([forward for forward, _ in points], [value for _, value in points])
+        axis.set_ylabel(_rank_label(index, width))
+    axes[-1].set_xlabel("probe forward passes")
+    figure.suptitle(series_title)
+    figure.tight_layout()
+    figure.savefig(path)
+    plt.close(figure)
+
+
+def plot_weight_l2(updates: list[dict], path: Path):
+    """Length of the participating weights before each step.
+
+    This is weight_l2 from the update record. The probes restore the weights
+    before it is measured, so the series is the trajectory of ||W||.
+    """
+    if "weight_l2" not in updates[0]:
+        return
+    xs = [row["forward_passes_total"] for row in updates]
+    figure, axis = plt.subplots(figsize=(8, 4.5))
+    axis.plot(xs, [row["weight_l2"] for row in updates])
+    axis.set_xlabel("probe forward passes")
+    axis.set_ylabel("weight L2")
+    figure.tight_layout()
+    figure.savefig(path)
+    plt.close(figure)
+
+
+def plot_step_l2(updates: list[dict], path: Path):
+    """Step length that was actually applied, one point per update.
+
+    Both pickles store this as step_l2. For zeroth-order it is the clipped
+    length, step_l2_before times the clip factor. For Adam it is the L2 of
+    the weight change Adam wrote. Adam has no separate unclipped length.
+    """
+    if "step_l2" not in updates[0]:
+        return
+    xs = [row["forward_passes_total"] for row in updates]
+    figure, axis = plt.subplots(figsize=(8, 4.5))
+    axis.plot(xs, [row["step_l2"] for row in updates])
+    axis.set_xlabel("probe forward passes")
+    axis.set_ylabel("step L2")
     figure.tight_layout()
     figure.savefig(path)
     plt.close(figure)
 
 
 def plot_step_l2_before(updates: list[dict], path: Path):
-    """Before-clip step length, drawn only when the pickle recorded it.
+    """Step length before clipping, one point per update.
 
-    The after-clip length is on the same axes when that field is present,
-    so a clipped run shows the cap taking effect.
+    step_l2_before is ||ΔW|| from the directional derivatives, before
+    MAX_STEP_TO_WEIGHT_L2 shrinks the step. Only a zeroth-order pickle
+    has this field. Adam records step_l2 alone.
     """
     if "step_l2_before" not in updates[0]:
         return
     xs = [row["forward_passes_total"] for row in updates]
     figure, axis = plt.subplots(figsize=(8, 4.5))
-    axis.plot(xs, [row["step_l2_before"] for row in updates], label="before clip")
-    if "step_l2" in updates[0]:
-        axis.plot(xs, [row["step_l2"] for row in updates], label="after clip")
+    axis.plot(xs, [row["step_l2_before"] for row in updates])
     axis.set_xlabel("probe forward passes")
-    axis.set_ylabel("step L2")
-    axis.legend()
+    axis.set_ylabel("step L2 before clipping")
     figure.tight_layout()
     figure.savefig(path)
     plt.close(figure)
@@ -347,6 +486,41 @@ def analyze(pickle_path: Path, debug_dir: Path):
     plot_accuracy(metrics, updates, evals, lookup, run_dir / "accuracy_vs_forwards.png")
     plot_derivatives(updates, run_dir / "directional_derivatives.png")
     plot_derivatives_vs_forwards(updates, run_dir / "directional_derivatives_vs_forwards.png")
+    plot_derivatives_by_size(updates, run_dir / "directional_derivatives_by_size.png")
+    plot_derivatives_by_size_vs_forwards(
+        updates, run_dir / "directional_derivatives_by_size_vs_forwards.png"
+    )
+    # Adam stores q_i^T grad L beside the probe estimate. A zeroth-order
+    # pickle has no such list, so these four files are skipped.
+    if updates and "true_directional_derivatives" in updates[0]:
+        true_key = "true_directional_derivatives"
+        plot_derivatives(
+            updates,
+            run_dir / "true_directional_derivatives.png",
+            value_key=true_key,
+            series_title="True directional derivatives by direction",
+            xlabel="q_i^T grad L",
+        )
+        plot_derivatives_vs_forwards(
+            updates,
+            run_dir / "true_directional_derivatives_vs_forwards.png",
+            value_key=true_key,
+            series_title="True directional derivatives versus forward passes",
+        )
+        plot_derivatives_by_size(
+            updates,
+            run_dir / "true_directional_derivatives_by_size.png",
+            value_key=true_key,
+            series_title="True directional derivatives from largest to smallest",
+        )
+        plot_derivatives_by_size_vs_forwards(
+            updates,
+            run_dir / "true_directional_derivatives_by_size_vs_forwards.png",
+            value_key=true_key,
+            series_title="True directional derivatives from largest to smallest",
+        )
+    plot_weight_l2(updates, run_dir / "weight_l2_vs_forwards.png")
+    plot_step_l2(updates, run_dir / "step_l2_vs_forwards.png")
     plot_step_l2_before(updates, run_dir / "step_l2_before_vs_forwards.png")
     write_summary(updates, ratios, lower, upper, test_points, metrics, evals, run_dir / "summary.txt")
     print(f"wrote plots to {run_dir}")

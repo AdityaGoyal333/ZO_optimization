@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""Entry point. Translates short names to Hugging Face ids and calls run_pipeline.
+"""Entry point. Translates short names to Hugging Face ids and starts a run.
 
 Usage:
     python main.py --model roberta-large --dataset sst2 --perturbation-rank 8 \
         --batch-size 64 --learning-rate 1e-6 --epsilon 1e-3 --seed 0 \
-        --test-size 256 --epochs 10
+        --test-size 256 --forward-passes 160
+
+    python main.py --optimizer adam --model roberta-large --dataset sst2 \
+        --perturbation-rank 8 --batch-size 64 --learning-rate 1e-5 --epsilon 1e-3 \
+        --seed 0 --test-size 256 --forward-passes 160
 """
 
 import argparse
 import sys
 
+import constants
+from adam import run_adam
 from pipeline import run_pipeline
 
 
@@ -184,8 +190,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--epsilon", type=float, required=True)
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--test-size", type=int, required=True)
-    parser.add_argument("--epochs", type=int, required=True)
+    parser.add_argument(
+        "--sequence-length",
+        type=int,
+        default=constants.MAX_SEQUENCE_LENGTH,
+        help="Truncate a prompt longer than this many tokens. "
+        "Each batch is still padded only to its own longest sequence.",
+    )
+    parser.add_argument(
+        "--forward-passes",
+        type=int,
+        required=True,
+        help="Probe-forward budget. Two per direction per update. "
+        "Training stops before the update that would pass this. "
+        "Pool evals are not counted.",
+    )
     parser.add_argument("--output-dir", default="outputs")
+    parser.add_argument(
+        "--optimizer",
+        choices=("zo", "adam"),
+        default="zo",
+        help="zo steps along the probe estimates. adam steps with Adam and "
+        "records each probe estimate next to the true q_i^T grad L.",
+    )
     return parser.parse_args(argv)
 
 
@@ -194,7 +221,8 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
 
     # The short names are kept too, so the saved config is readable.
-    run_pipeline(
+    runner = run_adam if args.optimizer == "adam" else run_pipeline
+    runner(
         hf_model_name=MODELS[args.model],
         friendly_model=args.model,
         dataset_spec=DATASETS[args.dataset],
@@ -206,7 +234,8 @@ def main(argv: list[str] | None = None) -> None:
         epsilon=args.epsilon,
         seed=args.seed,
         test_size=args.test_size,
-        epochs=args.epochs,
+        forward_passes=args.forward_passes,
+        sequence_length=args.sequence_length,
         output_dir=args.output_dir,
     )
 

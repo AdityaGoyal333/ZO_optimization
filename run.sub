@@ -3,28 +3,40 @@
 # The script rewrites one metrics file and one checkpoint per experiment
 # inside outputs/ every FLUSH_EVERY updates (constants.py). The file name
 # includes the model, dataset, rank, batch size, learning rate, k, epsilon,
-# seed, test size, and epochs, so parallel jobs do not overwrite each other.
+# seed, test size, and probe-forward budget, so parallel jobs do not overwrite each other.
 # Condor copies the outputs directory back on exit and on eviction.
 
 container_image =  osdf:///chtc/staging/a/agoyal33/chronos4.sif 
 
 
+# Rank 8 probes 16 forwards per update, so 24000 is 1500 updates.
 # compared to paper
-#shell = /opt/conda/envs/chronos/bin/pip install 'datasets' 'huggingface-hub>=0.34.0,<1.0' && /opt/conda/envs/chronos/bin/python -u main.py --model roberta-large --perturbation-rank 8 --batch-size 64 --learning-rate 8e-4 --dataset rte --k 16 --epsilon  1e-4 --seed 0 --test-size 1000 --epochs 1500 --output-dir outputs/gradient_clipping
-#shell = /opt/conda/envs/chronos/bin/pip install 'datasets' 'huggingface-hub>=0.34.0,<1.0' && /opt/conda/envs/chronos/bin/python -u main.py --model roberta-large --perturbation-rank 8 --batch-size 64 --learning-rate 8e-4 --dataset snli --k 16 --epsilon 1e-4 --seed 0 --test-size 1000 --epochs 1500 --output-dir outputs/gradient_clipping
-#shell = /opt/conda/envs/chronos/bin/pip install 'datasets' 'huggingface-hub>=0.34.0,<1.0' && /opt/conda/envs/chronos/bin/python -u main.py --model roberta-large --perturbation-rank 8 --batch-size 64 --learning-rate 8e-4 --dataset mnli --k 16 --epsilon 1e-4 --seed 0 --test-size 1000 --epochs 1500 --output-dir outputs/gradient_clipping
+#shell = /opt/conda/envs/chronos/bin/pip install 'datasets' 'huggingface-hub>=0.34.0,<1.0' && /opt/conda/envs/chronos/bin/python -u main.py --model roberta-large --perturbation-rank 5 --batch-size 64 --learning-rate 1e-5 --dataset rte --k 512 --epsilon  1e-4 --seed 0 --test-size 1000 --forward-passes 2000 --output-dir outputs/gradient_clipping --optimizer adam
+#shell = /opt/conda/envs/chronos/bin/pip install 'datasets' 'huggingface-hub>=0.34.0,<1.0' && /opt/conda/envs/chronos/bin/python -u main.py --model roberta-large --perturbation-rank 5 --batch-size 64 --learning-rate 1e-5 --dataset snli --k 512 --epsilon 1e-4 --seed 0 --test-size 1000 --forward-passes 2000 --output-dir outputs/gradient_clipping --optimizer adam
+#shell = /opt/conda/envs/chronos/bin/pip install 'datasets' 'huggingface-hub>=0.34.0,<1.0' && /opt/conda/envs/chronos/bin/python -u main.py --model roberta-large --perturbation-rank 5 --batch-size 64 --learning-rate 1e-5 --dataset mnli --k 512 --epsilon 1e-4 --seed 0 --test-size 1000 --forward-passes 2000 --output-dir outputs/gradient_clipping --optimizer adam
 
-#shell = /opt/conda/envs/chronos/bin/pip install 'datasets' 'huggingface-hub>=0.34.0,<1.0' && /opt/conda/envs/chronos/bin/python -u main.py --model roberta-large --perturbation-rank 8 --batch-size 64 --learning-rate 4e-5 --dataset sst2 --k 16 --epsilon 1e-4 --seed 0 --test-size 1000 --epochs 1500 --output-dir outputs/gradient_clipping
-#shell = /opt/conda/envs/chronos/bin/pip install 'datasets' 'huggingface-hub>=0.34.0,<1.0' && /opt/conda/envs/chronos/bin/python -u main.py --model roberta-large --perturbation-rank 8 --batch-size 64 --learning-rate 4e-5 --dataset sst5 --k 16 --epsilon 1e-4 --seed 0 --test-size 1000 --epochs 1500 --output-dir outputs/gradient_clipping
-#shell = /opt/conda/envs/chronos/bin/pip install 'datasets' 'huggingface-hub>=0.34.0,<1.0' && /opt/conda/envs/chronos/bin/python -u main.py --model roberta-large --perturbation-rank 8 --batch-size 64 --learning-rate 4e-5 --dataset trec --k 16 --epsilon 1e-4 --seed 0 --test-size 1000 --epochs 1500 --output-dir outputs/gradient_clipping
 
-#shell = /opt/conda/envs/chronos/bin/pip install 'datasets' 'huggingface-hub>=0.34.0,<1.0' && /opt/conda/envs/chronos/bin/python -u main.py --model roberta-large --perturbation-rank 8 --batch-size 64 --learning-rate 4e-5 --dataset sst2 --k 512 --epsilon 1e-4 --seed 0 --test-size 1000 --epochs 1500 --output-dir outputs/gradient_clipping
-#shell = /opt/conda/envs/chronos/bin/pip install 'datasets' 'huggingface-hub>=0.34.0,<1.0' && /opt/conda/envs/chronos/bin/python -u main.py --model roberta-large --perturbation-rank 8 --batch-size 64 --learning-rate 4e-5 --dataset sst5 --k 512 --epsilon 1e-4 --seed 0 --test-size 1000 --epochs 1500 --output-dir outputs/gradient_clipping
+#shell = /opt/conda/envs/chronos/bin/pip install 'datasets' 'huggingface-hub>=0.34.0,<1.0' && /opt/conda/envs/chronos/bin/python -u main.py --model roberta-large --perturbation-rank 8 --batch-size 64 --learning-rate 1e-5 --dataset rte --k 512 --epsilon  1e-3 --seed 0 --test-size 1000 --forward-passes 200000 --output-dir outputs/gradient_clipping
+shell = /opt/conda/envs/chronos/bin/pip install 'datasets' 'huggingface-hub>=0.34.0,<1.0' && /opt/conda/envs/chronos/bin/python -u main.py --model roberta-large --perturbation-rank 5 --batch-size 64 --learning-rate 1e-5 --dataset mnli --k 512 --epsilon  1e-3 --seed 0 --test-size 1000 --forward-passes 200000 --output-dir outputs/gradient_clipping
+
+
+#shell = /opt/conda/envs/chronos/bin/pip install 'datasets' 'huggingface-hub>=0.34.0,<1.0' && /opt/conda/envs/chronos/bin/python -u main.py --model roberta-large --perturbation-rank 2 --batch-size 64 --learning-rate 2e-4 --dataset snli --k 512 --epsilon 1e-4 --seed 0 --test-size 1000 --forward-passes 2000 --output-dir outputs/gradient_clipping 
+#shell = /opt/conda/envs/chronos/bin/pip install 'datasets' 'huggingface-hub>=0.34.0,<1.0' && /opt/conda/envs/chronos/bin/python -u main.py --model roberta-large --perturbation-rank 2 --batch-size 64 --learning-rate 2e-4 --dataset mnli --k 512 --epsilon 1e-4 --seed 0 --test-size 1000 --forward-passes 2000 --output-dir outputs/gradient_clipping
+
+
+
+
+#shell = /opt/conda/envs/chronos/bin/pip install 'datasets' 'huggingface-hub>=0.34.0,<1.0' && /opt/conda/envs/chronos/bin/python -u main.py --model roberta-large --perturbation-rank 8 --batch-size 64 --learning-rate 4e-5 --dataset sst2 --k 16 --epsilon 1e-4 --seed 0 --test-size 1000 --forward-passes 25000 --output-dir outputs/gradient_clipping
+#shell = /opt/conda/envs/chronos/bin/pip install 'datasets' 'huggingface-hub>=0.34.0,<1.0' && /opt/conda/envs/chronos/bin/python -u main.py --model roberta-large --perturbation-rank 8 --batch-size 64 --learning-rate 4e-5 --dataset sst5 --k 16 --epsilon 1e-4 --seed 0 --test-size 1000 --forward-passes 25000 --output-dir outputs/gradient_clipping
+#shell = /opt/conda/envs/chronos/bin/pip install 'datasets' 'huggingface-hub>=0.34.0,<1.0' && /opt/conda/envs/chronos/bin/python -u main.py --model roberta-large --perturbation-rank 8 --batch-size 64 --learning-rate 4e-5 --dataset trec --k 16 --epsilon 1e-4 --seed 0 --test-size 1000 --forward-passes 25000 --output-dir outputs/gradient_clipping
+
+#shell = /opt/conda/envs/chronos/bin/pip install 'datasets' 'huggingface-hub>=0.34.0,<1.0' && /opt/conda/envs/chronos/bin/python -u main.py --model roberta-large --perturbation-rank 8 --batch-size 64 --learning-rate 4e-5 --dataset sst2 --k 512 --epsilon 1e-4 --seed 0 --test-size 1000 --forward-passes 25000 --output-dir outputs/gradient_clipping
+#shell = /opt/conda/envs/chronos/bin/pip install 'datasets' 'huggingface-hub>=0.34.0,<1.0' && /opt/conda/envs/chronos/bin/python -u main.py --model roberta-large --perturbation-rank 8 --batch-size 64 --learning-rate 4e-5 --dataset sst5 --k 512 --epsilon 1e-4 --seed 0 --test-size 1000 --forward-passes 25000 --output-dir outputs/gradient_clipping
 
 gpus_maximum_capability = 9.0
 
 should_transfer_files = YES
-transfer_input_files = /home/agoyal33/zeroth_order/main.py, /home/agoyal33/zeroth_order/pipeline.py, /home/agoyal33/zeroth_order/data.py, /home/agoyal33/zeroth_order/directions.py, /home/agoyal33/zeroth_order/forward.py, /home/agoyal33/zeroth_order/constants.py
+transfer_input_files = /home/agoyal33/zeroth_order/main.py, /home/agoyal33/zeroth_order/pipeline.py, /home/agoyal33/zeroth_order/adam.py, /home/agoyal33/zeroth_order/data.py, /home/agoyal33/zeroth_order/directions.py, /home/agoyal33/zeroth_order/forward.py, /home/agoyal33/zeroth_order/constants.py
 transfer_output_files = outputs/gradient_clipping
 when_to_transfer_output = ON_EXIT_OR_EVICT
 
@@ -40,10 +52,11 @@ error  = /home/agoyal33/zeroth_order/condor_logs/gpu_$(Cluster)_$(Process).err
 log    = /home/agoyal33/zeroth_order/condor_logs/gpu_$(Cluster)_$(Process).log
 
 request_gpus = 1
-request_cpus = 8
-request_memory = 10 GB
+request_cpus = 14
+request_memory = 10GB
 request_disk   = 20GB
 
-+GPUJobLength = "short"
++WantGPULab = true
++GPUJobLength = "long"
 
 queue 1

@@ -160,6 +160,18 @@ def direction_norms(layers: list[MatrixLayer], frames) -> list[float]:
     return norms
 
 
+def _unit_piece(layer, direction_u, direction_v, index: int, norm: float, like: torch.Tensor):
+    """This block's columns of unit q_i, and the scale alpha/norm.
+
+    `like` sets the device and dtype. Callers pass the weight when writing
+    the direction and the gradient when projecting onto it. Both paths use
+    this piece, so the probe and the projection cannot drift apart.
+    """
+    column_u = direction_u[:, index].to(device=like.device, dtype=like.dtype)
+    column_v = direction_v[:, index].to(device=like.device, dtype=like.dtype)
+    return column_u, column_v, layer.alpha / norm
+
+
 def accumulate_direction(layers, frames, index: int, coefficient: float, norm: float):
     """Add coefficient * q_index to every parameter that carries component index.
 
@@ -172,16 +184,41 @@ def accumulate_direction(layers, frames, index: int, coefficient: float, norm: f
         if index >= rank_num:
             continue
 
-        # Frames are built on CPU; move this one column pair to the weight.
-        column_u = direction_u[:, index].to(device=layer.param.device, dtype=layer.param.dtype)
-        column_v = direction_v[:, index].to(device=layer.param.device, dtype=layer.param.dtype)
-        # alpha / norm turns this piece into its share of unit q_i.
-        step = coefficient * layer.alpha / norm
+        column_u, column_v, scale = _unit_piece(
+            layer, direction_u, direction_v, index, norm, layer.param
+        )
+        step = coefficient * scale
         if layer.param.ndim == 1:
             # u v^T is n x 1. The parameter is stored as a vector of length n.
             layer.param.data.add_(column_u * column_v.reshape(-1)[0], alpha=step)
         else:
             layer.param.data.add_(torch.outer(column_u, column_v), alpha=step)
+
+
+def project_gradient(layers, frames, norms) -> list[float]:
+    """q_i^T g for every direction, from the gradient stored on the weights.
+
+    The frames and norms are the ones build_step_directions just returned,
+    so this is the inner product with the same unit direction the probes use.
+    A block with no column i, or with no gradient, adds 0.
+    """
+    values = []
+    for index, norm in enumerate(norms):
+        total = 0.0
+        for layer, (direction_u, direction_v, rank_num) in zip(layers, frames):
+            if index >= rank_num or layer.param.grad is None:
+                continue
+            column_u, column_v, scale = _unit_piece(
+                layer, direction_u, direction_v, index, norm, layer.param.grad
+            )
+            if layer.param.ndim == 1:
+                slope = torch.dot(column_u, layer.param.grad)
+                total += scale * float(column_v.reshape(-1)[0].item()) * float(slope.item())
+            else:
+                slope = torch.dot(column_u, layer.param.grad @ column_v)
+                total += scale * float(slope.item())
+        values.append(total)
+    return values
 
 
 def probe_coefficients(layers, frames, norms, epsilon: float, loss_fn):

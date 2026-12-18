@@ -6,8 +6,8 @@ wires those pieces together and writes the metrics.
 
 Outputs, rewritten every FLUSH_EVERY updates. The file name contains the
 run settings, so two jobs that share --output-dir do not overwrite each other:
-    <model>_<dataset>_rank<r>_bs<b>_lr<lr>_k<k>_eps<eps>_seed<s>_test<n>_ep<e>_metrics.pkl
-    <model>_<dataset>_rank<r>_bs<b>_lr<lr>_k<k>_eps<eps>_seed<s>_test<n>_ep<e>_checkpoint.pt
+    <model>_<dataset>_rank<r>_bs<b>_lr<lr>_k<k>_eps<eps>_seed<s>_test<n>_seq<n>_fwd<f>_metrics.pkl
+    <model>_<dataset>_rank<r>_bs<b>_lr<lr>_k<k>_eps<eps>_seed<s>_test<n>_seq<n>_fwd<f>_checkpoint.pt
 """
 
 import os
@@ -42,11 +42,20 @@ def run_pipeline(
     epsilon: float,
     seed: int,
     test_size: int,
-    epochs: int,
+    forward_passes: int,
+    sequence_length: int,
     output_dir: str,
 ):
-    """Train on one fixed few-shot pool and periodically score a fixed test pool."""
-    _validate_run_args(perturbation_rank, batch_size, learning_rate, k, epsilon, test_size, epochs)
+    """Train on one fixed few-shot pool until the probe-forward budget is spent.
+
+    The budget counts the two probes per direction. The logging forward and
+    the pool evals are not part of it, so two datasets with the same budget
+    and the same rank take the same number of updates.
+    """
+    _validate_run_args(
+        perturbation_rank, batch_size, learning_rate, k, epsilon, test_size,
+        forward_passes, sequence_length,
+    )
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"device: {device}")
@@ -101,8 +110,27 @@ def run_pipeline(
             f"capped at their smaller side: {thin_matrices}"
         )
 
-    train_loader = make_loader(train_rows, tokenizer, dataset_spec, batch_size, shuffle=True)
-    test_loader = make_loader(test_rows, tokenizer, dataset_spec, batch_size, shuffle=False)
+    # Every kept SVD column is one direction, probed twice. The widest
+    # parameter sets the count, and it does not change between updates.
+    probes_per_update = 2 * max(layer.rank_cap for layer in layers)
+    if forward_passes < probes_per_update:
+        raise ValueError(
+            f"forward budget {forward_passes} is smaller than one update "
+            f"({probes_per_update} probe forwards)"
+        )
+    print(f"probe forwards per update: {probes_per_update}")
+    print(
+        f"forward budget: {forward_passes} "
+        f"({forward_passes // probes_per_update} updates)"
+    )
+
+    print(f"sequence length: {sequence_length}")
+    train_loader = make_loader(
+        train_rows, tokenizer, dataset_spec, batch_size, shuffle=True, max_length=sequence_length,
+    )
+    test_loader = make_loader(
+        test_rows, tokenizer, dataset_spec, batch_size, shuffle=False, max_length=sequence_length,
+    )
 
     # --- Metrics: the run config, then one record per update and per eval ---
     output_path = Path(output_dir)
@@ -122,7 +150,9 @@ def run_pipeline(
             "epsilon": epsilon,
             "seed": seed,
             "test_size_requested": test_size,
-            "epochs": epochs,
+            "sequence_length": sequence_length,
+            "forward_passes": forward_passes,
+            "probes_per_update": probes_per_update,
             "d": parameter_count,
             "dataloader_seed": constants.DATALOADER_SEED,
             "train_size": len(train_rows),
@@ -158,11 +188,20 @@ def run_pipeline(
     flush_outputs(metrics, model, output_path)
 
     # --- Training loop ---
+    # One update is atomic. Stop before the update that would pass the budget,
+    # so the last step still probes every direction and then writes the weights.
+    # A finished pass over the pool starts another one, which reshuffles it.
     forward_total = 0
     update = 0
+    epoch = 0
     try:
-        for epoch in range(epochs):
+        while forward_total + probes_per_update <= forward_passes:
+            saw_batch = False
             for step, batch in enumerate(train_loader):
+                saw_batch = True
+                if forward_total + probes_per_update > forward_passes:
+                    break
+
                 batch = move_batch(batch, device)
 
                 # One new perturbation seed per update, as in FZOO.
@@ -177,6 +216,11 @@ def run_pipeline(
                     learning_rate,
                     step_seed,
                 )
+                if record["n_forward_passes"] != probes_per_update:
+                    raise RuntimeError(
+                        f"update used {record['n_forward_passes']} probe forwards, "
+                        f"expected {probes_per_update}"
+                    )
 
                 # Add the loop position and the running probe count.
                 update += 1
@@ -221,6 +265,9 @@ def run_pipeline(
 
                 if update % constants.FLUSH_EVERY == 0:
                     flush_outputs(metrics, model, output_path)
+            if not saw_batch:
+                raise RuntimeError("Training loader produced no batches.")
+            epoch += 1
         if update > 0:
             _record_final(model, train_loader, test_loader, device, update, metrics)
     finally:
@@ -311,7 +358,9 @@ def _experiment_stem(config: dict) -> str:
         f"_eps{token(config['epsilon'])}"
         f"_seed{token(config['seed'])}"
         f"_test{token(config['test_size_requested'])}"
-        f"_ep{token(config['epochs'])}"
+        f"_seq{token(config['sequence_length'])}"
+        f"_fwd{token(config['forward_passes'])}"
+        f"_steptoweight{token(constants.MAX_STEP_TO_WEIGHT_L2)}"
     )
 
 
@@ -361,7 +410,10 @@ def _atomic_torch_save(path: Path, payload: dict):
     os.replace(temporary, path)
 
 
-def _validate_run_args(perturbation_rank, batch_size, learning_rate, k, epsilon, test_size, epochs):
+def _validate_run_args(
+    perturbation_rank, batch_size, learning_rate, k, epsilon, test_size,
+    forward_passes, sequence_length,
+):
     """Fail fast, before any download, on a value that cannot work."""
     if perturbation_rank < 1:
         raise ValueError("perturbation rank must be >= 1")
@@ -375,5 +427,9 @@ def _validate_run_args(perturbation_rank, batch_size, learning_rate, k, epsilon,
         raise ValueError("epsilon must be > 0")
     if test_size < 1:
         raise ValueError("test size must be >= 1")
-    if epochs < 1:
-        raise ValueError("epochs must be >= 1")
+    if forward_passes < 1:
+        raise ValueError("forward passes must be >= 1")
+    if sequence_length < 1 or sequence_length > constants.MODEL_MAX_SEQUENCE_LENGTH:
+        raise ValueError(
+            f"sequence length must be from 1 to {constants.MODEL_MAX_SEQUENCE_LENGTH}"
+        )
